@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RAG Assistant</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+
+  <header>
+    <div class="logo">RAG Assistant</div>
+    <div class="status-badge initializing" id="status-badge">Starting up...</div>
+  </header>
+
+  <main>
+    <div class="container">
+
+      <!-- Documents card -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="section-label">Documents</h2>
+          <button class="btn-outline" id="toggle-upload-btn">Upload Files</button>
+        </div>
+        <div id="doc-list" class="doc-list">
+          <span class="muted">Loading...</span>
+        </div>
+
+        <div id="upload-panel" class="upload-panel hidden">
+          <div class="drop-zone" id="drop-zone">
+            <div class="drop-icon">&#8593;</div>
+            <p id="drop-text">Drag &amp; drop .txt or .pdf files here, or click to browse</p>
+            <input type="file" id="file-input" multiple accept=".txt,.pdf" hidden />
+          </div>
+          <button class="btn-primary" id="upload-btn">Upload</button>
+        </div>
+      </div>
+
+      <!-- Ask card -->
+      <div class="card">
+        <h2 class="section-label">Ask a Question</h2>
+        <textarea
+          id="question"
+          rows="3"
+          placeholder="Type your question here… (Ctrl+Enter to submit)"
+        ></textarea>
+        <div class="ask-row">
+          <span class="hint">Ctrl + Enter to send</span>
+          <button class="btn-primary" id="ask-btn">Ask</button>
+        </div>
+      </div>
+
+      <!-- Loading -->
+      <div id="loading" class="loading-wrapper hidden">
+        <div class="spinner"></div>
+        <span>Searching documents and generating answer…</span>
+      </div>
+
+      <!-- Results -->
+      <div id="results" class="hidden">
+
+        <div id="error-card" class="error-card hidden"></div>
+
+        <div id="answer-card" class="card answer-card hidden">
+          <h3>Answer</h3>
+          <div id="answer-text" class="answer-text"></div>
+        </div>
+
+        <div id="sources-card" class="card sources-card hidden">
+          <h3>
+            Sources
+            <span class="badge green" id="sources-count"></span>
+          </h3>
+          <ol id="sources-list" class="sources-list"></ol>
+        </div>
+
+      </div>
+
+    </div>
+  </main>
+
+  <script>
+    // ── Status polling ──────────────────────────────────────────
+    let statusInterval = setInterval(pollStatus, 2000);
+    pollStatus();
+
+    function pollStatus() {
+      fetch('/status')
+        .then(r => r.json())
+        .then(data => {
+          const badge = document.getElementById('status-badge');
+          badge.className = 'status-badge ' + data.state;
+          badge.textContent = data.message;
+
+          if (data.state === 'ready' || data.state === 'error') {
+            clearInterval(statusInterval);
+          }
+          if (data.state === 'ready') {
+            loadDocuments();
+          }
+        })
+        .catch(() => {});
+    }
+
+    // ── Documents list ──────────────────────────────────────────
+    function loadDocuments() {
+      fetch('/documents')
+        .then(r => r.json())
+        .then(data => {
+          const list = document.getElementById('doc-list');
+          if (!data.documents.length) {
+            list.innerHTML = '<span class="muted">No documents yet. Upload .txt files above.</span>';
+          } else {
+            list.innerHTML = data.documents
+              .map(d => `<span class="doc-tag">${d}</span>`)
+              .join('');
+          }
+        });
+    }
+
+    // ── Upload panel toggle ─────────────────────────────────────
+    document.getElementById('toggle-upload-btn').addEventListener('click', () => {
+      document.getElementById('upload-panel').classList.toggle('hidden');
+    });
+
+    // ── Drop zone ───────────────────────────────────────────────
+    const dropZone  = document.getElementById('drop-zone');
+    const fileInput = document.getElementById('file-input');
+    const dropText  = document.getElementById('drop-text');
+
+    dropZone.addEventListener('click', () => fileInput.click());
+
+    dropZone.addEventListener('dragover', e => {
+      e.preventDefault();
+      dropZone.classList.add('active');
+    });
+    dropZone.addEventListener('dragleave', () => dropZone.classList.remove('active'));
+    dropZone.addEventListener('drop', e => {
+      e.preventDefault();
+      dropZone.classList.remove('active');
+      fileInput.files = e.dataTransfer.files;
+      refreshDropText();
+    });
+    fileInput.addEventListener('change', refreshDropText);
+
+    function refreshDropText() {
+      const n = fileInput.files.length;
+      dropText.textContent = n
+        ? `${n} file${n > 1 ? 's' : ''} selected`
+        : 'Drag & drop .txt or .pdf files here, or click to browse';
+    }
+
+    // ── Upload submit ───────────────────────────────────────────
+    document.getElementById('upload-btn').addEventListener('click', () => {
+      const files = fileInput.files;
+      if (!files.length) { alert('Select files first.'); return; }
+
+      const form = new FormData();
+      for (const f of files) form.append('files', f);
+
+      fetch('/upload', { method: 'POST', body: form })
+        .then(r => r.json())
+        .then(data => {
+          if (data.error) { alert(data.error); return; }
+          alert(data.message);
+          fileInput.value = '';
+          refreshDropText();
+          document.getElementById('upload-panel').classList.add('hidden');
+          document.getElementById('doc-list').innerHTML = '<span class="muted">Reindexing…</span>';
+          // Restart polling until ready again
+          clearInterval(statusInterval);
+          statusInterval = setInterval(pollStatus, 2000);
+          pollStatus();
+        });
+    });
+
+    // ── Ask ─────────────────────────────────────────────────────
+    document.getElementById('ask-btn').addEventListener('click', askQuestion);
+    document.getElementById('question').addEventListener('keydown', e => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) askQuestion();
+    });
+
+    function askQuestion() {
+      const question = document.getElementById('question').value.trim();
+      if (!question) return;
+
+      setLoading(true);
+      clearResults();
+
+      fetch('/ask', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question })
+      })
+        .then(r => r.json())
+        .then(data => {
+          setLoading(false);
+          if (data.error) {
+            showError(data.error);
+            return;
+          }
+          showAnswer(data.answer, data.sources);
+        })
+        .catch(() => {
+          setLoading(false);
+          showError('Network error. Please try again.');
+        });
+    }
+
+    function setLoading(on) {
+      document.getElementById('loading').classList.toggle('hidden', !on);
+      document.getElementById('ask-btn').disabled = on;
+    }
+
+    function clearResults() {
+      const r = document.getElementById('results');
+      r.classList.add('hidden');
+      ['error-card', 'answer-card', 'sources-card'].forEach(id =>
+        document.getElementById(id).classList.add('hidden')
+      );
+    }
+
+    function showError(msg) {
+      const errCard = document.getElementById('error-card');
+      errCard.textContent = '⚠ ' + msg;
+      errCard.classList.remove('hidden');
+      document.getElementById('results').classList.remove('hidden');
+    }
+
+    function showAnswer(answer, sources) {
+      document.getElementById('answer-text').textContent = answer;
+      document.getElementById('answer-card').classList.remove('hidden');
+
+      const list = document.getElementById('sources-list');
+      list.innerHTML = sources.map((s, i) => `
+        <li>
+          <span class="source-num">${i + 1}</span>
+          <span class="source-text">${escHtml(s)}</span>
+        </li>
+      `).join('');
+      document.getElementById('sources-count').textContent = `${sources.length} found`;
+      document.getElementById('sources-card').classList.remove('hidden');
+
+      const results = document.getElementById('results');
+      results.classList.remove('hidden');
+      results.classList.add('fade-in');
+    }
+
+    function escHtml(str) {
+      return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    }
+  </script>
+
+</body>
+</html>
